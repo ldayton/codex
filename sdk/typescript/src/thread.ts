@@ -40,6 +40,7 @@ export type Input = string | UserInput[];
 /** Represent a thread of conversation with the agent. One thread can have multiple consecutive turns. */
 export class Thread {
   private readonly _cli: CodexCli;
+  private _used = false;
   private _id: string | null;
   private _registeredTools?: TurnTools["registered"];
   private _threadOptions: ThreadOptions;
@@ -53,7 +54,10 @@ export class Thread {
   constructor(cli: CodexCli, threadOptions: ThreadOptions, id: string | null = null) {
     this._cli = cli;
     this._id = id;
-    this._threadOptions = threadOptions;
+    this._threadOptions = { ...threadOptions };
+    if (id !== null && (threadOptions.ephemeral || threadOptions.isolated)) {
+      throw new Error("Cannot resume an ephemeral thread");
+    }
   }
 
   /** Provides the input to the agent and streams events as they are produced during the turn. */
@@ -66,6 +70,10 @@ export class Thread {
     turnOptions: TurnOptions = {},
   ): AsyncGenerator<ThreadEvent> {
     // Another run can start a different thread while this one waits for a reply.
+    if (this._threadOptions.ephemeral || this._threadOptions.isolated) {
+      if (this._used) throw new Error("An ephemeral thread can only run once");
+      this._used = true;
+    }
     const resumeId = this._id;
     const tools = new TurnTools(turnOptions.tools, this._registeredTools);
     const events = runAppServerTurn(

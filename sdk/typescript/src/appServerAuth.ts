@@ -1,3 +1,8 @@
+import type { AuthMode } from "../../../codex-rs/app-server-protocol/schema/typescript/AuthMode";
+import type { GetAuthStatusResponse } from "../../../codex-rs/app-server-protocol/schema/typescript/GetAuthStatusResponse";
+import type { PlanType } from "../../../codex-rs/app-server-protocol/schema/typescript/PlanType";
+import type { Account } from "../../../codex-rs/app-server-protocol/schema/typescript/v2/Account";
+import type { GetAccountResponse } from "../../../codex-rs/app-server-protocol/schema/typescript/v2/GetAccountResponse";
 import type { LoginAccountResponse } from "../../../codex-rs/app-server-protocol/schema/typescript/v2/LoginAccountResponse";
 import type { CodexOptions } from "./codexOptions";
 import { envKey } from "./env";
@@ -29,4 +34,33 @@ export async function authenticateAppServer(
   if (login.type !== "apiKey") {
     throw new Error("App Server did not confirm API key authentication.");
   }
+}
+
+/** Credential-free view of the current provider account and login method. */
+export type AccountSnapshot = {
+  authMethod: AuthMode | null;
+  accountType: Account["type"] | null;
+  userId: string | null;
+  workspaceId: string | null;
+  planType: PlanType | null;
+};
+
+export async function readAccount(
+  request: (method: string, params: unknown) => Promise<unknown>,
+): Promise<AccountSnapshot> {
+  // account/read groups several distinct login methods under the same account type.
+  const state = (await request("account/read", { refreshToken: false })) as GetAccountResponse & {
+    workspaceRouting?: { chatgptAccountId?: string };
+  };
+  const status = (await request("getAuthStatus", {
+    includeToken: false,
+    refreshToken: false,
+  })) as GetAuthStatusResponse;
+  return {
+    authMethod: status.authMethod ?? null,
+    accountType: state.account?.type ?? null,
+    userId: state.userId ?? null,
+    workspaceId: state.workspaceRouting?.chatgptAccountId ?? null,
+    planType: state.account?.type === "chatgpt" ? state.account.planType : null,
+  };
 }

@@ -2,10 +2,22 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { expect, it, jest } from "@jest/globals";
 
+import { appServerAccount } from "../src/appServer";
+import type { CodexOptions } from "../src/codexOptions";
+import type { ThreadOptions } from "../src/threadOptions";
 import { CodexCli } from "../src/cli";
 import { Thread } from "../src/thread";
 
-function fakeServer(resumeId: string | null = null, startup?: object) {
+function fakeServer(
+  resumeId: string | null = null,
+  startup?: object,
+  options: {
+    thread?: ThreadOptions;
+    response?: object;
+    method?: string;
+    limits?: CodexOptions["processLimits"];
+  } = {},
+) {
   let deferTurnReply = false;
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(),
@@ -13,11 +25,11 @@ function fakeServer(resumeId: string | null = null, startup?: object) {
     stderr: new PassThrough(),
     kill: jest.fn(),
   });
-  const cli = new CodexCli({ codexPathOverride: "unused", env: {} });
+  const cli = new CodexCli({ codexPathOverride: "unused", env: {}, processLimits: options.limits });
   const start = jest
     .spyOn(cli, "startAppServer")
     .mockReturnValue(child as unknown as ReturnType<CodexCli["startAppServer"]>);
-  const thread = new Thread(cli, { skipGitRepoCheck: true }, resumeId);
+  const thread = new Thread(cli, { skipGitRepoCheck: true, ...options.thread }, resumeId);
   const receive = (message: unknown) => child.stdout.write(JSON.stringify(message) + "\n");
   const requests: Array<{ id: string; method?: string; params?: unknown }> = [];
   const history: {
@@ -70,15 +82,30 @@ function fakeServer(resumeId: string | null = null, startup?: object) {
       receive({ id, result: {} });
       if (startup) receive(startup);
     }
+    if (id === "account/read") {
+      receive({
+        id,
+        result: {
+          account: { type: "chatgpt", planType: "plus", email: "private" },
+          userId: "user",
+        },
+      });
+    }
+    if (id === "getAuthStatus") {
+      receive({ id, result: { authMethod: options.method ?? "chatgpt", authToken: "private" } });
+    }
     if (id === "thread/start" || id === "thread/resume") {
-      receive({ id, result: { thread: { id: request.params.threadId ?? "thread" } } });
+      receive({
+        id,
+        result: options.response ?? { thread: { id: request.params.threadId ?? "thread" } },
+      });
     }
   });
   child.stdin.on("finish", () => setImmediate(() => child.emit("close", 0)));
   function delayTurnReply() {
     deferTurnReply = true;
   }
-  return { child, thread, requests, receive, start, delayTurnReply, history };
+  return { cli, child, thread, requests, receive, start, delayTurnReply, history };
 }
 
 const turn = { id: "t1", status: "completed", items: [] };
@@ -703,4 +730,178 @@ it("keeps the matching tools when overlapping starts reply out of order", async 
   expect(requests.find((r) => r.method === "thread/resume")?.params).toMatchObject({
     threadId: slowId,
   });
+});
+
+const isolated = { baseInstructions: "Summarize.", developerInstructions: "Use only the input." };
+const confirmed = {
+  thread: { id: "thread", ephemeral: true },
+  modelProvider: "openai",
+  isolatedDynamicTools: true,
+  approvalPolicy: "never",
+  sandbox: { type: "readOnly", networkAccess: false },
+};
+
+it("checks isolation and the login on the same connection before submitting the prompt", async () => {
+  const { thread, requests, receive } = fakeServer(null, undefined, {
+    thread: { isolated, requireChatgpt: { userId: "user" } },
+    response: confirmed,
+  });
+  const { events } = await thread.runStreamed("Hello");
+  await events.next();
+  expect(requests.map((r) => r.method)).toEqual([
+    "initialize",
+    "initialized",
+    "account/read",
+    "getAuthStatus",
+    "thread/start",
+    "turn/start",
+  ]);
+  expect(requests[4]?.params).toMatchObject({
+    ...isolated,
+    ephemeral: true,
+    isolatedDynamicTools: true,
+    environments: [],
+    dynamicTools: [],
+    disableImplicitProjectTrust: true,
+    modelProvider: "openai",
+    allowProviderModelFallback: false,
+    approvalPolicy: "never",
+    sandbox: "read-only",
+  });
+  receive(completed);
+  await events.next();
+  expect((await events.next()).done).toBe(true);
+  await expect(thread.run("Again")).rejects.toThrow("only run once");
+});
+
+it.each([
+  { ...confirmed, isolatedDynamicTools: undefined },
+  { ...confirmed, approvalPolicy: "on-request" },
+  { ...confirmed, sandbox: { type: "readOnly", networkAccess: true } },
+  { ...confirmed, thread: { id: "thread" } },
+  { ...confirmed, modelProvider: "other" },
+])("withholds input when a required setting is missing: %j", async (response) => {
+  const { thread, requests } = fakeServer(null, undefined, {
+    thread: { isolated, requireChatgpt: true },
+    response,
+  });
+  await expect(thread.run("private")).rejects.toThrow("did not confirm");
+  expect(requests.some((r) => r.method === "turn/start")).toBe(false);
+});
+
+it.each(["personalAccessToken", "agentIdentity", "headers", "apikey", "chatgptAuthTokens"])(
+  "rejects %s even with a ChatGPT account",
+  async (method) => {
+    const { thread, requests } = fakeServer(null, undefined, {
+      thread: { requireChatgpt: true },
+      method,
+    });
+    await expect(thread.run("private")).rejects.toThrow("ChatGPT login");
+    expect(requests.some((r) => r.method === "thread/start")).toBe(false);
+  },
+);
+
+it("projects account metadata without requesting credentials or creating a thread", async () => {
+  const { cli, requests } = fakeServer();
+  expect(await appServerAccount(cli, {})).toEqual({
+    authMethod: "chatgpt",
+    accountType: "chatgpt",
+    planType: "plus",
+    userId: "user",
+    workspaceId: null,
+  });
+  expect(requests.at(-1)).toMatchObject({
+    method: "getAuthStatus",
+    params: { includeToken: false, refreshToken: false },
+  });
+});
+
+it("rejects unmetered completions when usage is required", async () => {
+  const { thread, receive } = fakeServer();
+  const { events } = await thread.runStreamed("Hello", { requireUsage: true });
+  await events.next();
+  receive(completed);
+  await expect(events.next()).rejects.toThrow("without reporting token usage");
+});
+
+it("rejects server requests on isolated threads", async () => {
+  const { thread, receive } = fakeServer(null, undefined, {
+    thread: { isolated },
+    response: confirmed,
+  });
+  const { events } = await thread.runStreamed("Hello");
+  await events.next();
+  receive({ id: "approval", method: "item/commandExecution/requestApproval", params: {} });
+  await expect(events.next()).rejects.toThrow("Unexpected App Server request");
+});
+
+it("rejects an unterminated frame across chunks before JSON parsing", async () => {
+  const { thread, child } = fakeServer(null, undefined, { limits: { maxFrameBytes: 256 } });
+  const { events } = await thread.runStreamed("Hello");
+  await events.next();
+  child.stdout.write("é".repeat(128));
+  expect(child.kill).not.toHaveBeenCalled();
+  child.stdout.write("x");
+  await expect(events.next()).rejects.toThrow("maxFrameBytes");
+  expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+});
+
+it("counts combined pipe bytes even after the final message", async () => {
+  const { thread, child, receive } = fakeServer(null, undefined, {
+    limits: { maxOutputBytes: 65536 },
+  });
+  const { events } = await thread.runStreamed("Hello");
+  await events.next();
+  receive(completed);
+  child.stderr.write(Buffer.alloc(65536));
+  await events.next();
+  await expect(events.next()).rejects.toThrow("maxOutputBytes");
+});
+
+it("requires a matching ChatGPT user when one was specified", async () => {
+  const { thread, requests } = fakeServer(null, undefined, {
+    thread: { requireChatgpt: { userId: "different" } },
+  });
+  await expect(thread.run("private")).rejects.toThrow("ChatGPT login");
+  expect(requests.some((r) => r.method === "thread/start")).toBe(false);
+});
+
+it("prevents isolated tools from being silently accepted in final snapshots", async () => {
+  const { thread, receive } = fakeServer(null, undefined, {
+    thread: { isolated },
+    response: confirmed,
+  });
+  const { events } = await thread.runStreamed("Hello");
+  await events.next();
+  receive({
+    method: "turn/completed",
+    params: {
+      threadId: "thread",
+      turn: { ...turn, items: [{ type: "webSearch" }] },
+    },
+  });
+  await expect(events.next()).rejects.toThrow("Unexpected item");
+});
+
+it("refuses conflicting isolation options before starting the server", async () => {
+  const { thread, start } = fakeServer(null, undefined, {
+    thread: { isolated, sandboxMode: "workspace-write" },
+  });
+  await expect(thread.run("Hello")).rejects.toThrow("Isolated threads require");
+  expect(start).not.toHaveBeenCalled();
+});
+
+it("supports ephemeral threads independently of tool isolation", async () => {
+  const { cli, thread, requests, receive } = fakeServer(null, undefined, {
+    thread: { ephemeral: true },
+    response: { thread: confirmed.thread },
+  });
+  expect(() => new Thread(cli, { ephemeral: true }, "saved")).toThrow("Cannot resume");
+  const { events } = await thread.runStreamed("Hello");
+  await events.next();
+  expect(requests[2]?.params).toMatchObject({ ephemeral: true });
+  expect(requests[2]?.params).not.toHaveProperty("isolatedDynamicTools");
+  receive(completed);
+  await events.next();
+  await events.next();
 });

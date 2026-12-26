@@ -34,7 +34,20 @@ export class CodexCli {
   readonly options: CodexOptions;
 
   constructor(options: CodexOptions) {
-    this.options = options;
+    const limits = options.processLimits;
+    if (limits?.killProcessGroup && process.platform === "win32") {
+      throw new Error("killProcessGroup requires POSIX process groups");
+    }
+    for (const value of [limits?.maxOutputBytes, limits?.maxFrameBytes]) {
+      if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0)) {
+        throw new RangeError("App Server byte limits must be positive safe integers");
+      }
+    }
+    const grace = limits?.shutdownGraceMs;
+    if (grace !== undefined && (!Number.isInteger(grace) || grace < 0 || grace > 2147483647)) {
+      throw new RangeError("Invalid App Server shutdown grace period");
+    }
+    this.options = limits ? { ...options, processLimits: { ...limits } } : options;
     const executable = options.codexPathOverride;
     if (executable) {
       // Preserve relative overrides when the server starts in a different working directory.
@@ -96,7 +109,12 @@ export class CodexCli {
         ...overrides.flatMap((override) => ["--config", override]),
         ...appServerAuthArgs(apiKey),
       ],
-      { cwd, env, windowsHide: true },
+      {
+        cwd,
+        env,
+        windowsHide: true,
+        ...(this.options.processLimits?.killProcessGroup && { detached: true }),
+      },
     );
   }
 }

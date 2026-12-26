@@ -10,6 +10,8 @@ export type TurnOptions = {
   cyberAccessProgram?: CyberAccessProgram;
   /** JSON schema describing the expected agent output. */
   outputSchema?: unknown;
+  /** Reject a completed turn without an observed token usage report. */
+  requireUsage?: boolean;
   /**
    * Experimental host functions for this turn. The first turn defines the thread's
    * tool schemas. Pass callbacks again on each turn that may run them.

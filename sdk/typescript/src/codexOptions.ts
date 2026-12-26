@@ -4,6 +4,17 @@ export type CodexConfigObject = { [key: string]: CodexConfigValue };
 
 export type CodexOptions = {
   codexPathOverride?: string;
+  /** Limits apply to each spawned App Server, including initialization. */
+  processLimits?: {
+    /** Maximum combined stdout and stderr bytes. */
+    maxOutputBytes?: number;
+    /** Maximum bytes before a newline on stdout. */
+    maxFrameBytes?: number;
+    /** Start a separate POSIX process group and terminate it on cancellation. */
+    killProcessGroup?: boolean;
+    /** Grace period after closing stdin, in milliseconds. Defaults to 2000. */
+    shutdownGraceMs?: number;
+  };
   baseUrl?: string;
   apiKey?: string;
   /**

@@ -1,3 +1,4 @@
+import { realpath } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { types } from "node:util";
@@ -7,14 +8,20 @@ import type { ServerRequest } from "../../../codex-rs/app-server-protocol/schema
 import type { ConfigReadResponse } from "../../../codex-rs/app-server-protocol/schema/typescript/v2/ConfigReadResponse";
 import type { SandboxPolicy } from "../../../codex-rs/app-server-protocol/schema/typescript/v2/SandboxPolicy";
 import type { ThreadReadResponse } from "../../../codex-rs/app-server-protocol/schema/typescript/v2/ThreadReadResponse";
-import { appServerApiKey, authenticateAppServer } from "./appServerAuth";
+import {
+  appServerApiKey,
+  authenticateAppServer,
+  readAccount,
+  type AccountSnapshot,
+} from "./appServerAuth";
 import { AppServerEvents } from "./appServerEvents";
 import { AppServerGoals } from "./appServerGoals";
 import { appServerOptions, resumeOverrides } from "./appServerOptions";
+import { monitorOutput } from "./appServerOutput";
 import { resolveThreadId } from "./appServerResume";
 import { abortError, type CodexCli } from "./cli";
 import type { ThreadEvent } from "./events";
-import type { TurnTools } from "./functionTools";
+import { TurnTools } from "./functionTools";
 import type { Input } from "./thread";
 import type { ThreadOptions } from "./threadOptions";
 import type { TurnOptions } from "./turnOptions";
@@ -26,7 +33,11 @@ type Message =
   | { id: string; result: unknown };
 
 type ThreadResponse = {
-  thread: { id: string };
+  thread: { id: string; ephemeral?: boolean };
+  isolatedDynamicTools?: boolean;
+  approvalPolicy?: string;
+  modelProvider?: string;
+  model?: string;
   sandbox: SandboxPolicy;
   runtimeWorkspaceRoots?: string[];
   collaborationMode?: { mode: string } | null;
@@ -73,6 +84,37 @@ function startupHint(stderr: string): string | undefined {
   return undefined;
 }
 
+function checkIsolatedNotification(message: ServerNotification) {
+  const allowed = (item: { type: string }) =>
+    ["userMessage", "agentMessage", "reasoning"].includes(item.type);
+  switch (message.method) {
+    case "item/started":
+    case "item/completed":
+      if (allowed(message.params.item)) return;
+      break;
+    case "turn/completed":
+      if ((message.params.turn.items ?? []).every(allowed)) return;
+      break;
+    case "rawResponseItem/completed":
+      if (["message", "agent_message", "reasoning"].includes(message.params.item.type)) return;
+      break;
+    default:
+      return;
+  }
+  throw new Error("Unexpected item in an isolated thread");
+}
+
+export async function appServerAccount(
+  cli: CodexCli,
+  options: { workingDirectory?: string; signal?: AbortSignal },
+): Promise<AccountSnapshot> {
+  const cwd = options.workingDirectory ? await realpath(options.workingDirectory) : process.cwd();
+  const session = runSession(cli, cwd, options.signal);
+  const result = await session.next();
+  if (!result.done || !result.value) throw new Error("Missing App Server account response");
+  return result.value;
+}
+
 /** A turn owns one stdio connection. Dropping the iterator also closes the server. */
 export async function* runAppServerTurn(
   cli: CodexCli,
@@ -84,23 +126,74 @@ export async function* runAppServerTurn(
 ): AsyncGenerator<ThreadEvent> {
   const { signal } = turn;
   if (signal?.aborted) throw abortError(signal);
-  const { cwd, config, startParams, resumeParams, turnParams } = await appServerOptions(
-    input,
-    thread,
-    turn,
-  );
+  const params = await appServerOptions(input, thread, turn);
+  yield* runSession(cli, params.cwd, signal, { requestedThread, thread, turn, tools, params });
+}
+
+async function* runSession(
+  cli: CodexCli,
+  cwd: string,
+  signal?: AbortSignal,
+  operation?: {
+    requestedThread: string | null;
+    thread: ThreadOptions;
+    turn: TurnOptions;
+    tools: TurnTools;
+    params: Awaited<ReturnType<typeof appServerOptions>>;
+  },
+): AsyncGenerator<ThreadEvent, AccountSnapshot | undefined> {
+  const {
+    requestedThread = null,
+    thread = {},
+    turn = {},
+    tools = new TurnTools(),
+    params,
+  } = operation ?? {};
+  const limits = cli.options.processLimits;
+  let account: AccountSnapshot | undefined;
+  let checkingAccount = false;
+  let threadRequested = false;
   const apiKey = appServerApiKey(cli.options);
   if (signal?.aborted) throw abortError(signal);
-  const child = cli.startAppServer(cwd, config, apiKey);
+  if (
+    thread.requireChatgpt &&
+    (apiKey ||
+      cli.options.baseUrl ||
+      cli.options.config?.openai_base_url ||
+      cli.options.configOverrides?.some((value) => /^\s*openai_base_url\s*=/.test(value)))
+  ) {
+    throw new Error("ChatGPT authentication cannot be combined with an API key or base URL");
+  }
+  const child = cli.startAppServer(cwd, params?.config ?? {}, apiKey);
   const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  let terminated = false;
+  function terminate() {
+    if (terminated) return;
+    terminated = true;
+    if (limits?.killProcessGroup && child.pid) {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+        return;
+      } catch {
+        // The group may already have exited.
+      }
+    }
+    child.kill("SIGKILL");
+  }
+  let overflow: Error | undefined;
+  const stdout = monitorOutput(child, limits, (error) => {
+    overflow = error;
+    terminate();
+    fail(error);
+  });
+  const lines = createInterface({ input: stdout, crlfDelay: Infinity });
   let initialized = false;
   let started = false;
   let finished = false;
   let terminalError: Error | undefined;
   // Buffer a small tail only during startup. Drain and discard later diagnostics.
   let stderr = "";
-  child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+  child.stderr.on("data", (chunk: Buffer) => {
     if (!initialized) stderr = (stderr + chunk).slice(-4096);
   });
 
@@ -115,7 +208,7 @@ export async function* runAppServerTurn(
     if (!events.push(event)) lines.pause();
   }
   const startupWarnings: ThreadEvent[] = [];
-  const adapter = new AppServerEvents();
+  const adapter = new AppServerEvents(turn.requireUsage);
   const callbacks = new Map<string, AbortController>();
   type ToolCall = Extract<ServerRequest, { method: "item/tool/call" }>;
   const beforeTurnReply: (ServerNotification | ToolCall)[] = [];
@@ -184,7 +277,10 @@ export async function* runAppServerTurn(
     }
     lines.close();
     child.stdin.end();
-    forceClose = setTimeout(() => child.kill("SIGKILL"), 2000).unref();
+    stdout.resume();
+    if (limits?.killProcessGroup && (interrupt || error)) terminate();
+    else if (!terminated)
+      forceClose = setTimeout(terminate, limits?.shutdownGraceMs ?? 2000).unref();
   }
 
   function fail(error: unknown) {
@@ -226,6 +322,21 @@ export async function* runAppServerTurn(
         overrides = await resumeOverrides(settings, resumeDirectory, thread.sandboxMode);
       }
     }
+    if (!params || thread.requireChatgpt) {
+      checkingAccount = true;
+      account = await readAccount(request);
+      if (!params) return finish();
+      const required = thread.requireChatgpt;
+      if (
+        account.accountType !== "chatgpt" ||
+        account.authMethod !== "chatgpt" ||
+        (typeof required === "object" && (!required.userId || required.userId !== account.userId))
+      ) {
+        throw new Error("Required ChatGPT login is unavailable");
+      }
+    }
+    const { startParams, resumeParams } = params;
+    threadRequested = true;
     if (resumeId !== null) {
       send({
         id: "thread/resume",
@@ -239,7 +350,7 @@ export async function* runAppServerTurn(
         params: {
           ...startParams,
           experimentalRawEvents: true,
-          dynamicTools: tools.definitions.length ? tools.definitions : undefined,
+          dynamicTools: thread.isolated || tools.definitions.length ? tools.definitions : undefined,
         },
       });
     }
@@ -248,18 +359,41 @@ export async function* runAppServerTurn(
   // Handle the reply synchronously. The next line in the same stdout chunk
   // can already contain a notification belonging to the new thread.
   function startTurn(result: ThreadResponse) {
+    if (!params) throw new Error("Unexpected thread response");
+    if ((thread.ephemeral || thread.isolated) && result.thread.ephemeral !== true) {
+      throw new Error("App Server did not confirm an ephemeral thread");
+    }
+    if (
+      thread.isolated &&
+      (result.isolatedDynamicTools !== true ||
+        result.approvalPolicy !== "never" ||
+        result.sandbox?.type !== "readOnly" ||
+        result.sandbox.networkAccess !== false)
+    ) {
+      throw new Error("App Server did not confirm thread isolation");
+    }
+    if (thread.requireChatgpt && result.modelProvider !== "openai") {
+      throw new Error("App Server did not confirm the OpenAI provider");
+    }
+    if (
+      (thread.requireChatgpt || thread.isolated) &&
+      thread.model &&
+      result.model !== thread.model
+    ) {
+      throw new Error("App Server selected a different model");
+    }
     threadId = result.thread.id;
     if (!threadId) throw new Error("Missing App Server thread ID");
     // A rejected first prompt leaves no saved thread to resume on retry.
     const line = encode({
       id: "turn/start",
       method: "turn/start",
-      params: { ...turnParams(result.runtimeWorkspaceRoots, result.sandbox), threadId },
+      params: { ...params.turnParams(result.runtimeWorkspaceRoots, result.sandbox), threadId },
     });
     if (!line || finished) return;
     goals = new AppServerGoals(
       finish,
-      !turn.outputSchema && result.collaborationMode?.mode !== "plan",
+      !thread.isolated && !turn.outputSchema && result.collaborationMode?.mode !== "plan",
     );
     started = true;
     enqueue({ type: "thread.started", thread_id: threadId });
@@ -298,12 +432,13 @@ export async function* runAppServerTurn(
         pending.resolve(message.result);
         pending = undefined;
       } else if (
+        threadRequested &&
         !started &&
         message.id === (threadId !== null ? "thread/resume" : "thread/start")
       ) {
         if (message.id === "thread/start") tools.registered = tools.definitions;
         startTurn(message.result as ThreadResponse);
-      } else if (message.id === "turn/start" && !turnId) {
+      } else if (started && message.id === "turn/start" && !turnId) {
         turnId = (message.result as { turn: { id: string } }).turn.id;
         if (!turnId) throw new Error("Missing App Server turn ID");
         for (const early of beforeTurnReply) {
@@ -315,6 +450,7 @@ export async function* runAppServerTurn(
       return;
     }
     if ("id" in message) {
+      if (thread.isolated || !params) throw new Error("Unexpected App Server request");
       if (message.method === "item/tool/call") {
         // A tool request cannot establish the identity of the current turn.
         if (started && !turnId && message.params.threadId === threadId)
@@ -343,8 +479,20 @@ export async function* runAppServerTurn(
       }
       return;
     }
-    const { params } = message;
-    if (params && "threadId" in params && params.threadId && params.threadId !== threadId) return;
+    const { params: notification } = message;
+    if (checkingAccount && message.method === "account/updated") {
+      throw new Error("Account changed during the turn");
+    }
+    if ((thread.isolated || thread.requireChatgpt) && message.method === "model/rerouted") {
+      throw new Error("App Server rerouted the model");
+    }
+    if (
+      notification &&
+      "threadId" in notification &&
+      notification.threadId &&
+      notification.threadId !== threadId
+    )
+      return;
     if (!started) {
       // Match exec's refusal to run without the user's command rules. App Server
       // reports this as a startup warning and provides no structured error code.
@@ -371,6 +519,13 @@ export async function* runAppServerTurn(
     }
     if (!goals?.accept(message, turnId)) return;
     if (message.method === "turn/started") turnId = message.params.turn.id;
+    if (
+      turn.requireUsage &&
+      message.method === "thread/tokenUsage/updated" &&
+      message.params.turnId !== turnId
+    )
+      return;
+    if (thread.isolated) checkIsolatedNotification(message);
     if (message.method === "item/completed" && message.params.item.type === "dynamicToolCall") {
       // Code Mode can terminate a single cell while other calls are still running.
       const callId = message.params.item.id;
@@ -394,10 +549,13 @@ export async function* runAppServerTurn(
   signal?.addEventListener("abort", cancel, { once: true });
   child.once("error", fail);
   child.stdin.on("error", fail);
+  child.stdout.on("error", fail);
+  child.stderr.on("error", fail);
   lines.once("error", fail);
   lines.once("close", () => fail(new Error("App Server closed stdout before turn completion")));
   child.once("close", (code, signal) => {
     fail(new Error(`App Server exited before turn completion (${signal ?? code})`));
+    clearTimeout(forceClose);
   });
   lines.on("line", (line) => {
     if (finished || signal?.aborted) return;
@@ -416,6 +574,9 @@ export async function* runAppServerTurn(
     void start().catch(fail);
     for await (const event of events) yield event;
     if (terminalError) throw terminalError;
+    await closed;
+    if (overflow) throw overflow;
+    return account;
   } catch (error) {
     if (!initialized && !signal?.aborted && error instanceof Error) {
       // stderr can finish after stdout. Wait for both before classifying the failure.

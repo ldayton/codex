@@ -66,3 +66,21 @@ it.each([
   },
   20000,
 );
+
+it("inspects a synthetic saved API key without exposing it", async () => {
+  const home = process.env.CODEX_HOME!;
+  await writeFile(path.join(home, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "saved-key" }));
+  await writeFile(path.join(home, "config.toml"), 'cli_auth_credentials_store = "file"\n');
+  const { client, cleanup } = createTestClient();
+  try {
+    expect(await client.account({ workingDirectory: home })).toEqual({
+      authMethod: "apikey",
+      accountType: "apiKey",
+      planType: null,
+      userId: null,
+      workspaceId: null,
+    });
+  } finally {
+    cleanup();
+  }
+});

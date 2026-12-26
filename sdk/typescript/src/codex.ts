@@ -1,3 +1,5 @@
+import { appServerAccount } from "./appServer";
+import type { AccountSnapshot } from "./appServerAuth";
 import { CodexOptions } from "./codexOptions";
 import { CodexCli } from "./cli";
 import { Thread } from "./thread";
@@ -13,6 +15,13 @@ export class Codex {
 
   constructor(options: CodexOptions = {}) {
     this.cli = new CodexCli(options);
+  }
+
+  /** Inspect the current login without starting a thread or requesting tokens. */
+  account(
+    options: { workingDirectory?: string; signal?: AbortSignal } = {},
+  ): Promise<AccountSnapshot> {
+    return appServerAccount(this.cli, options);
   }
 
   /**

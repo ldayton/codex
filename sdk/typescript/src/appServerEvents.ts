@@ -42,6 +42,9 @@ type PendingCall = {
  * Keep item IDs and ordering consistent with exec/src/event_processor_with_jsonl_output.rs.
  */
 export class AppServerEvents {
+  constructor(private readonly requireUsage = false) {}
+
+  private metered = false;
   private nextId = 0;
   private running = new Map<string, ThreadItem>();
   private pending: PendingCall[] = [];
@@ -57,6 +60,7 @@ export class AppServerEvents {
     switch (method) {
       case "turn/started":
         this.inTurn = true;
+        this.metered = false;
         this.lastMessageId = undefined;
         this.lastError = undefined;
         return [{ type: "turn.started" }];
@@ -138,6 +142,13 @@ export class AppServerEvents {
       output_tokens: total.outputTokens,
       reasoning_output_tokens: total.reasoningOutputTokens,
     };
+    if (
+      this.requireUsage &&
+      Object.values(next).some((value) => !Number.isSafeInteger(value) || value < 0)
+    ) {
+      throw new Error("App Server reported invalid token usage");
+    }
+    this.metered = true;
     // Count each token once even if compaction resets counters mid-turn.
     for (const key of Object.keys(next) as (keyof Usage)[]) {
       this.usage[key] += Math.max(0, next[key] - this.total[key]);
@@ -166,6 +177,9 @@ export class AppServerEvents {
       }
     }
     if (turn.status === "completed") {
+      if (this.requireUsage && !this.metered) {
+        throw new Error("App Server completed the turn without reporting token usage");
+      }
       if (finalMessage && finalMessage.id !== this.lastMessageId) {
         events.push(...this.itemEvents(threadId, finalMessage, "item.completed"));
       }

@@ -19,6 +19,13 @@ const cyberPrograms = {
 } as const;
 
 // Experimental fields are omitted from the generated stable protocol types.
+type StartParams = ThreadStartParams & {
+  allowProviderModelFallback?: boolean;
+  isolatedDynamicTools?: boolean;
+  disableImplicitProjectTrust?: boolean;
+  environments?: never[];
+};
+
 type TurnParams = Omit<TurnStartParams, "threadId"> & {
   cyberAccessProgram?: (typeof cyberPrograms)[keyof typeof cyberPrograms];
   runtimeWorkspaceRoots?: string[];
@@ -52,7 +59,47 @@ export async function appServerOptions(input: Input, thread: ThreadOptions, turn
   const common: Pick<ThreadStartParams, "model" | "sandbox"> = {};
   if (thread.model) common.model = thread.model;
   if (thread.sandboxMode) common.sandbox = thread.sandboxMode;
-  const startParams: ThreadStartParams = { ...common, threadSource: thread.threadSource ?? "user" };
+  const startParams: StartParams = { ...common, threadSource: thread.threadSource ?? "user" };
+  if (thread.ephemeral) startParams.ephemeral = true;
+  if (thread.requireChatgpt) {
+    config.forced_login_method = "chatgpt";
+    config.model_provider = "openai";
+    startParams.modelProvider = "openai";
+    startParams.allowProviderModelFallback = false;
+  }
+  if (thread.isolated) {
+    const { baseInstructions, developerInstructions } = thread.isolated;
+    if (
+      thread.ephemeral === false ||
+      thread.additionalDirectories?.length ||
+      turn.tools?.length ||
+      thread.networkAccessEnabled ||
+      thread.webSearchEnabled ||
+      (thread.webSearchMode && thread.webSearchMode !== "disabled") ||
+      (thread.approvalPolicy && thread.approvalPolicy !== "never") ||
+      (thread.sandboxMode && thread.sandboxMode !== "read-only") ||
+      (Array.isArray(input) && input.some((item) => item.type !== "text"))
+    ) {
+      throw new Error(
+        "Isolated threads require ephemeral, read-only, text-only execution without tools or network access",
+      );
+    }
+    if (typeof baseInstructions !== "string" || typeof developerInstructions !== "string") {
+      throw new Error("Isolated threads require explicit base and developer instructions");
+    }
+    config.web_search = "disabled";
+    config.approval_policy = "never";
+    Object.assign(startParams, {
+      ephemeral: true,
+      isolatedDynamicTools: true,
+      disableImplicitProjectTrust: true,
+      environments: [],
+      baseInstructions,
+      developerInstructions,
+      sandbox: "read-only",
+      approvalPolicy: "never",
+    } satisfies StartParams);
+  }
   const resumeParams: Omit<ThreadResumeParams, "threadId"> = { ...common };
   if (thread.workingDirectory) resumeParams.cwd = cwd;
   if (thread.approvalPolicy) {
